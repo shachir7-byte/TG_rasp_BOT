@@ -57,13 +57,10 @@ def get_main_keyboard(chat_id: int | None = None) -> InlineKeyboardMarkup:
         row1,
         row2,
         [
-            InlineKeyboardButton(text="📆 Эта неделя", callback_data="week"),
-            InlineKeyboardButton(text="➡️ След. неделя", callback_data="next_week"),
-        ],
-        [
+            InlineKeyboardButton(text="📆 Неделя", callback_data="week"),
             InlineKeyboardButton(text="⏰ Уведы", callback_data="notify_menu"),
-            InlineKeyboardButton(text="🔄 Сменить группу", callback_data="change_group"),
         ],
+        [InlineKeyboardButton(text="🔄 Сменить группу", callback_data="change_group")],
     ]
 
     footer = [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
@@ -186,7 +183,7 @@ async def cmd_menu(message: types.Message, state: FSMContext) -> None:
 @router.callback_query(F.data == "main_menu")
 async def handle_main_menu(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await _show_group_menu(callback.message, callback.from_user.id)
+    await _show_group_menu(callback, callback.from_user.id)
     await callback.answer()
 
 
@@ -240,7 +237,7 @@ async def handle_group_select(callback: types.CallbackQuery, state: FSMContext) 
     _, building_id, group = callback.data.split(":", 2)
     await set_user_group(callback.from_user.id, group)
     await log_action(callback.from_user.id, f"group:{group}")
-    await _show_group_menu(callback.message, callback.from_user.id)
+    await _show_group_menu(callback, callback.from_user.id)
     await callback.answer()
 
 
@@ -354,7 +351,7 @@ async def handle_help(callback: types.CallbackQuery, state: FSMContext) -> None:
 async def _render_schedule(callback: types.CallbackQuery, action: str) -> None:
     group = await get_user_group(callback.from_user.id)
     if group is None:
-        await _show_group_menu(callback.message, callback.from_user.id)
+        await _show_group_menu(callback, callback.from_user.id)
         await callback.answer()
         return
 
@@ -368,7 +365,9 @@ async def _render_schedule(callback: types.CallbackQuery, action: str) -> None:
     monday_date = today - timedelta(days=today.weekday()) + (
         timedelta(days=7) if is_next_week else timedelta()
     )
+    sunday_date = monday_date + timedelta(days=6)
     monday = monday_date.isoformat()
+    sunday = sunday_date.isoformat()
 
     if is_week:
         saturday_date = monday_date + timedelta(days=5)
@@ -384,11 +383,27 @@ async def _render_schedule(callback: types.CallbackQuery, action: str) -> None:
     await callback.answer("⏳ Загрузка...")
 
     try:
-        lessons, _ = await fetch_group_schedule(group, monday)
-        if not is_week:
+        lessons, engine = await fetch_group_schedule(group, monday)
+        if is_week:
+            # Некоторые API при запросе неопубликованной недели отдают пары текущей — отсекаем чужие даты
+            lessons = [lesson for lesson in lessons if monday <= lesson.date <= sunday]
+        else:
             lessons = [lesson for lesson in lessons if lesson.date == target_date]
 
-        text = format_schedule(title, lessons, is_week, datetime.now(TIMEZONE))
+        if is_next_week and not lessons:
+            try:
+                index = await get_index(engine.key)
+                if index.weeks and monday not in index.weeks:
+                    text = (
+                        f"📅 <b>{title}</b>\n\n"
+                        "⏳ <i>Расписание на следующую неделю ещё не опубликовано.</i>"
+                    )
+                else:
+                    text = format_schedule(title, lessons, is_week, datetime.now(TIMEZONE))
+            except Exception:
+                text = format_schedule(title, lessons, is_week, datetime.now(TIMEZONE))
+        else:
+            text = format_schedule(title, lessons, is_week, datetime.now(TIMEZONE))
         chunks = split_message(text)
 
         if action == "week":

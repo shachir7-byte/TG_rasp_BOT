@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
+from datetime import datetime
 from html import escape
 
 import psutil
@@ -10,8 +13,9 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import ADMIN_IDS
+from config import ADMIN_IDS, CACHE_TTL_SECONDS, DB_FILE, LOG_FILE
 from database import (
+    get_active_users_for_worker,
     get_admin_stats,
     get_all_users_chat_ids,
     get_selected_engine,
@@ -19,7 +23,8 @@ from database import (
     log_action,
     set_selected_engine,
 )
-from engines import ENGINES, get_engine, health_check, last_responded
+import engines as engines_pkg
+from engines import ENGINES, get_engine, get_index, health_check, last_responded
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -178,23 +183,50 @@ async def admin_test(callback: types.CallbackQuery) -> None:
         await callback.answer("🔐 Доступ запрещен", show_alert=True)
         return
 
-    await callback.answer("🧪 Диагностика...")
+    await callback.answer("🧪 Запускаю диагностику...")
     report = ["🧪 <b>Диагностика системы</b>", "──────────────────────────"]
 
+    # 1. База данных
     try:
         count = await get_user_count()
-        report.append(f"🗄 <b>База данных:</b> 🟢 OK ({count} пользователей)")
+        notify_count = len(await get_active_users_for_worker())
+        db_kb = os.path.getsize(DB_FILE) / 1024 if os.path.exists(DB_FILE) else 0.0
+        report.append(f"🗄 <b>База данных:</b> 🟢 OK (<code>{db_kb:.1f} KB</code>)")
+        report.append(f"   ├ Пользователей: <b>{count}</b>")
+        report.append(f"   └ С уведомлениями: <b>{notify_count}</b>")
     except Exception as error:
-        report.append(f"🗄 <b>База данных:</b> 🔴 {error}")
+        report.append(f"🗄 <b>База данных:</b> 🔴 {escape(str(error))}")
 
+    # 2. Движки и замер отклика
     report.append("")
-    report.append("🌐 <b>Движки:</b>")
-    health = await health_check()
+    report.append("🌐 <b>Движки расписания:</b>")
     selected = await get_selected_engine()
     for key, engine in ENGINES.items():
-        icon = "🟢" if health.get(key) else "🔴"
-        mark = " (выбран)" if key == selected else ""
-        report.append(f"   {icon} {key} ({engine.name}) — {_engine_role(engine)}{mark}")
+        started = time.monotonic()
+        try:
+            index = await get_index(key, force=True)
+            if index.buildings:
+                await engine.fetch_lessons(index.buildings[0], index.week or "")
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            groups_total = sum(len(b.groups) for b in index.buildings)
+            mark = " ✅" if key == selected else ""
+            report.append(
+                f"   🟢 <b>{key}</b> ({engine.name}) — <code>{elapsed_ms} мс</code>{mark}"
+            )
+            if index.buildings:
+                report.append(
+                    f"      └ Корпусов: {len(index.buildings)}, групп: {groups_total}, "
+                    f"неделя: <code>{index.week or '—'}</code>"
+                )
+            if index.weeks:
+                report.append(f"      └ Недель в API: {len(index.weeks)} ({index.weeks[0]} .. {index.weeks[-1]})")
+        except Exception as error:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            mark = " ✅" if key == selected else ""
+            report.append(
+                f"   🔴 <b>{key}</b> ({engine.name}) — <code>{elapsed_ms} мс</code>{mark}"
+            )
+            report.append(f"      └ {escape(str(error)[:80])}")
 
     last = last_responded()
     if last.get("engine"):
@@ -202,22 +234,61 @@ async def admin_test(callback: types.CallbackQuery) -> None:
         icon = "🟢" if last.get("ok") else "🔴"
         report.append(
             f"🎯 Последний ответ: {icon} {last_engine.key} ({last_engine.name}) "
-            f"в {last.get('at')}"
+            f"в <code>{last.get('at')}</code>"
         )
 
+    # 3. Кэш и логи
+    log_kb = os.path.getsize(LOG_FILE) / 1024 if os.path.exists(LOG_FILE) else 0.0
+    report.append("")
+    report.append("⚙️ <b>Кэш и логи:</b>")
+    report.append(
+        f"   ├ Кэш: индексов <code>{len(engines_pkg._index_cache)}</code>, "
+        f"недель <code>{len(engines_pkg._lessons_cache)}</code> (TTL {CACHE_TTL_SECONDS}с)"
+    )
+    report.append(f"   └ Размер bot.log: <code>{log_kb:.1f} KB</code>")
+
+    # 4. Хост (CPU, RAM, температура, аптайм)
     try:
         process = psutil.Process()
-        memory_mb = process.memory_info().rss / 1024 / 1024
+        proc_mb = process.memory_info().rss / 1024 / 1024
         cpu_percent = psutil.cpu_percent(interval=0.1)
+        vm = psutil.virtual_memory()
+        ram_used_gb = (vm.total - vm.available) / 1024**3
+        ram_total_gb = vm.total / 1024**3
+        uptime_sec = max(0, int(time.time() - psutil.boot_time()))
+        days, rem = divmod(uptime_sec, 86400)
+        hours, _ = divmod(rem, 3600)
+
+        temp_str = None
+        thermal_path = "/sys/class/thermal/thermal_zone0/temp"
+        if os.path.exists(thermal_path):
+            with open(thermal_path, encoding="utf-8") as f:
+                temp_str = f"{int(f.read().strip()) / 1000:.1f}°C"
+
         report.append("")
         report.append("💻 <b>Хост:</b>")
-        report.append(f"   ├ Загрузка CPU: <code>{cpu_percent}%</code>")
-        report.append(f"   └ Память процесса: <code>{memory_mb:.1f} MB</code>")
+        report.append(f"   ├ CPU: <code>{cpu_percent}%</code> | Бот: <code>{proc_mb:.1f} MB</code>")
+        report.append(
+            f"   ├ RAM: <code>{ram_used_gb:.1f}/{ram_total_gb:.1f} GB</code> "
+            f"(свободно <code>{vm.available / 1024**3:.1f} GB</code>)"
+        )
+        if temp_str:
+            report.append(f"   ├ Температура: <code>{temp_str}</code>")
+        report.append(f"   └ Аптайм: <code>{days}д {hours}ч</code>")
     except Exception as error:
-        report.append(f"💻 <b>Хост:</b> 🔴 {error}")
+        report.append(f"💻 <b>Хост:</b> 🔴 {escape(str(error))}")
 
     text = "\n".join(report)
-    await callback.message.answer(text, parse_mode="HTML", reply_markup=get_admin_kb())
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Повторить тест", callback_data="admin_test")],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_panel")],
+        ]
+    )
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
 @router.callback_query(F.data == "admin_broadcast")
