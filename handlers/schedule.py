@@ -57,10 +57,13 @@ def get_main_keyboard(chat_id: int | None = None) -> InlineKeyboardMarkup:
         row1,
         row2,
         [
-            InlineKeyboardButton(text="📆 Неделя", callback_data="week"),
-            InlineKeyboardButton(text="⏰ Уведы", callback_data="notify_menu"),
+            InlineKeyboardButton(text="📆 Эта неделя", callback_data="week"),
+            InlineKeyboardButton(text="➡️ След. неделя", callback_data="next_week"),
         ],
-        [InlineKeyboardButton(text="🔄 Сменить группу", callback_data="change_group")],
+        [
+            InlineKeyboardButton(text="⏰ Уведы", callback_data="notify_menu"),
+            InlineKeyboardButton(text="🔄 Сменить группу", callback_data="change_group"),
+        ],
     ]
 
     footer = [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
@@ -359,12 +362,18 @@ async def _render_schedule(callback: types.CallbackQuery, action: str) -> None:
     await log_action(callback.from_user.id, action)
 
     today = now_local().date()
-    is_week = action == "week"
+    is_next_week = action == "next_week"
+    is_week = action in ("week", "next_week")
     target_date = None if is_week else action.split(":", 1)[1]
-    monday = week_monday(today)
+    monday_date = today - timedelta(days=today.weekday()) + (
+        timedelta(days=7) if is_next_week else timedelta()
+    )
+    monday = monday_date.isoformat()
 
     if is_week:
-        title = f"Неделя ({monday[8:10]}.{monday[5:7]} — {(today + timedelta(days=5 - today.weekday())).strftime('%d.%m')})"
+        saturday_date = monday_date + timedelta(days=5)
+        prefix = "Следующая неделя" if is_next_week else "Текущая неделя"
+        title = f"{prefix} ({monday_date:%d.%m} — {saturday_date:%d.%m})"
     else:
         try:
             day = datetime.strptime(target_date, "%Y-%m-%d")
@@ -382,9 +391,22 @@ async def _render_schedule(callback: types.CallbackQuery, action: str) -> None:
         text = format_schedule(title, lessons, is_week, datetime.now(TIMEZONE))
         chunks = split_message(text)
 
+        if action == "week":
+            top_row = [
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="week"),
+                InlineKeyboardButton(text="➡️ След. неделя", callback_data="next_week"),
+            ]
+        elif action == "next_week":
+            top_row = [
+                InlineKeyboardButton(text="⬅️ Эта неделя", callback_data="week"),
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="next_week"),
+            ]
+        else:
+            top_row = [InlineKeyboardButton(text="🔄 Обновить", callback_data=action)]
+
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Обновить", callback_data=action)],
+                top_row,
                 [InlineKeyboardButton(text="🏠 Меню", callback_data="main_menu")],
             ]
         )
@@ -406,6 +428,12 @@ async def _render_schedule(callback: types.CallbackQuery, action: str) -> None:
 async def handle_week(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await _render_schedule(callback, "week")
+
+
+@router.callback_query(F.data == "next_week")
+async def handle_next_week(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await _render_schedule(callback, "next_week")
 
 
 @router.callback_query(F.data.startswith("day:"))

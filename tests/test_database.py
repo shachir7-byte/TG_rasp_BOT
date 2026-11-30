@@ -78,12 +78,28 @@ class DatabaseTests(unittest.TestCase):
 
     def test_stats(self):
         async def scenario():
+            from datetime import datetime, timedelta
+            from config import TIMEZONE
+
             await database.init_db()
             await database.save_user(1, "u1", "ИС-23/9-3")
             await database.log_action(1, "start")
             stats = await database.get_admin_stats()
             self.assertEqual(len(stats), 1)
             self.assertEqual(stats[0]["last_action"], "start")
+
+            # Свежая запись не удаляется при retention=30 дней
+            self.assertEqual(await database.clear_stats(), 0)
+            self.assertEqual(len(await database.get_admin_stats()), 1)
+
+            # Устаревшая запись (> 30 дней) удаляется
+            old_ts = (datetime.now(TIMEZONE) - timedelta(days=40)).isoformat()
+            db = await database.get_db_connection()
+            await db.execute(
+                "INSERT INTO stats (chat_id, action, timestamp) VALUES (?, ?, ?)",
+                (1, "old_action", old_ts),
+            )
+            await db.commit()
             self.assertEqual(await database.clear_stats(), 1)
 
         asyncio.run(scenario())

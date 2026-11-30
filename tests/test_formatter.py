@@ -67,6 +67,7 @@ class FormatterTests(unittest.TestCase):
 
     def test_is_lesson_now(self):
         self.assertTrue(is_lesson_now(lesson(), NOW))
+        self.assertFalse(is_lesson_now(lesson(date="2026-11-17"), NOW))
         self.assertFalse(is_lesson_now(lesson(time_start="10:00", time_end="11:20"), NOW))
         self.assertFalse(is_lesson_now(lesson(time_start="", time_end=""), NOW))
 

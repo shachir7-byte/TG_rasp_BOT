@@ -25,6 +25,8 @@ def is_lesson_now(lesson: Lesson, now: datetime) -> bool:
     try:
         local_now = now.astimezone() if now.tzinfo else now
         local_now = local_now.replace(tzinfo=None)
+        if lesson.date and lesson.date != f"{local_now:%Y-%m-%d}":
+            return False
         start = datetime.strptime(f"{local_now:%Y-%m-%d} {lesson.time_start}", "%Y-%m-%d %H:%M")
         end = datetime.strptime(f"{local_now:%Y-%m-%d} {lesson.time_end}", "%Y-%m-%d %H:%M")
     except ValueError:
